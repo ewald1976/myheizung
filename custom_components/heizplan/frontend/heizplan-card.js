@@ -278,8 +278,9 @@ class HeizplanCardContent extends HTMLElement {
       r.enabled && r.next_change
         ? `Ab ${fmtWhen(r.next_change)}: ${MODE_LABEL[r.next_mode]} (${fmtTemp(r.next_temperature)})`
         : "";
-    const sensorHint =
-      r.last_sensor_reset && Date.now() - new Date(r.last_sensor_reset) < 86400000
+    const sensorHint = r.sensor_fallback
+      ? `<div class="info alert">⚠ Raumfühler sendet nicht${r.sensor_last_seen ? ` (zuletzt ${fmtWhen(r.sensor_last_seen)})` : ""} – Thermostat regelt mit internem Fühler</div>`
+      : r.last_sensor_reset && Date.now() - new Date(r.last_sensor_reset) < 86400000
         ? `<div class="info alert">⚠ Thermostat war auf internen Sensor gesprungen – um ${fmtWhen(r.last_sensor_reset)} korrigiert</div>`
         : "";
     const badgeClass = r.source === "override" ? "override" : r.mode;

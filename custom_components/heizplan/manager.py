@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta
@@ -16,7 +17,7 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
     STATE_UNKNOWN,
 )
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -42,8 +43,13 @@ _LOGGER = logging.getLogger(__name__)
 
 BAD_STATES = (None, STATE_UNAVAILABLE, STATE_UNKNOWN)
 EXTERNAL = "external"
+INTERNAL = "internal"
 # Aqara E1 verwirft die externe Temperatur, wenn sie nicht regelmäßig kommt.
 EXTERNAL_PUSH_INTERVAL = timedelta(minutes=5)
+# Zigbee-Hygrometer melden sich üblicherweise mindestens stündlich, auch ohne Änderung.
+SENSOR_MAX_AGE = timedelta(hours=2)
+# Kurze Aussetzer (z. B. Neustart von Zigbee2MQTT) sollen nicht umschalten.
+SENSOR_BAD_GRACE = timedelta(minutes=10)
 # E1 übernimmt die Solltemperatur erst, wenn der Modus manual angekommen ist.
 PRESET_SETTLE_SECONDS = 2
 
@@ -169,6 +175,9 @@ class HeizplanManager:
             "next_temperature": self.temperature_for(upcoming[1]) if upcoming else None,
             "sensor_resets": external.get("resets", 0),
             "last_sensor_reset": external.get("last_reset"),
+            "sensor_fallback": external.get("fallback", False),
+            # Nur im Fehlerfall, sonst schriebe jede Messung einen neuen Zustand in den Recorder.
+            "sensor_last_seen": external.get("last_seen") if external.get("fallback") else None,
         }
 
     def as_dict(self) -> dict[str, Any]:
@@ -352,10 +361,60 @@ class HeizplanManager:
         _LOGGER.info("%s auf %s °C gesetzt", entity_id, temperature)
         return True
 
+    def _sensor_last_seen(self, sensor_state: State) -> datetime:
+        """Letztes Lebenszeichen des Hygrometers.
+
+        HA schreibt bei MQTT-Sensoren keinen neuen Zustand, solange der Wert gleich bleibt.
+        Eine konstante Temperatur allein heißt also nicht, dass der Fühler ausgefallen ist.
+        Am verlässlichsten ist die last_seen-Entität von Zigbee2MQTT (übersteht auch
+        Neustarts), sonst zählt die jüngste Meldung aller Messwerte desselben Geräts.
+        """
+        seen = [sensor_state.last_reported]
+        registry = er.async_get(self.hass)
+        sensor = registry.async_get(sensor_state.entity_id)
+        if sensor and sensor.device_id:
+            for entry in er.async_entries_for_device(registry, sensor.device_id):
+                if entry.domain != "sensor" or entry.platform != sensor.platform:
+                    continue
+                state = self.hass.states.get(entry.entity_id)
+                if state is None or state.state in BAD_STATES:
+                    continue
+                if entry.entity_id.endswith("_last_seen"):
+                    parsed = dt_util.parse_datetime(state.state)
+                    if parsed and parsed.tzinfo:
+                        return parsed
+                    continue
+                seen.append(state.last_reported)
+        return max(seen)
+
+    def _external_value(
+        self, info: dict[str, Any], entity_id: str, now: datetime
+    ) -> tuple[float | None, bool]:
+        """Liefert (Messwert oder None, Fühler gilt als ausgefallen)."""
+        state = self.hass.states.get(entity_id)
+        value = None
+        if state is not None and state.state not in BAD_STATES:
+            try:
+                value = float(state.state)
+            except ValueError:
+                pass
+        if state is None or value is None or not math.isfinite(value):
+            bad_since = info.setdefault("bad_since", now)
+            # Ein bereits ausgefallener Fühler gilt erst mit einem gültigen Wert wieder als intakt.
+            return None, info.get("fallback", False) or now - bad_since >= SENSOR_BAD_GRACE
+        info.pop("bad_since", None)
+        last_seen = self._sensor_last_seen(state)
+        info["last_seen"] = dt_util.as_local(last_seen).isoformat()
+        return round(value, 1), now - last_seen >= SENSOR_MAX_AGE
+
     async def _async_check_external_sensor(
         self, room_id: str, room: dict[str, Any], now: datetime
     ) -> None:
-        """Aqara-Bug: Das E1 springt gelegentlich von 'external' auf 'internal' zurück."""
+        """Versorgt das E1 mit der Hygrometer-Temperatur.
+
+        Aqara-Bug: Das E1 springt gelegentlich von 'external' auf 'internal' zurück.
+        Ist das Hygrometer ausgefallen, regelt das E1 bewusst mit dem internen Fühler.
+        """
         info = self._external.setdefault(room_id, {"resets": 0})
         climate = room["climate"]
         select_id = self._thermostat_entity(climate, "select", "_sensor")
@@ -366,12 +425,39 @@ class HeizplanManager:
                 info["warned"] = True
             return
 
+        value, failed = self._external_value(info, room["temp_sensor"], now)
+        if failed and not info.get("fallback"):
+            _LOGGER.warning(
+                "%s liefert keine aktuellen Werte (zuletzt %s) – %s nutzt den internen Fühler",
+                room["temp_sensor"], info.get("last_seen", "unbekannt"), climate,
+            )
+        info["fallback"] = failed
+        if failed:
+            # Bleibt gesetzt, bis das E1 'external' bestätigt: kein Aqara-Rücksprung.
+            info["on_internal"] = True
+
         select_state = self.hass.states.get(select_id)
         if select_state is None or select_state.state in BAD_STATES:
             return
         forced = False
         try:
-            if select_state.state != EXTERNAL:
+            if failed:
+                if select_state.state != INTERNAL:
+                    await self.hass.services.async_call(
+                        "select", "select_option",
+                        {ATTR_ENTITY_ID: select_id, "option": INTERNAL}, blocking=True,
+                    )
+                return
+            if select_state.state == EXTERNAL:
+                forced = info.pop("on_internal", False)
+            elif info.get("on_internal"):
+                _LOGGER.info("%s sendet wieder – %s nutzt ihn erneut", room["temp_sensor"], climate)
+                await self.hass.services.async_call(
+                    "select", "select_option",
+                    {ATTR_ENTITY_ID: select_id, "option": EXTERNAL}, blocking=True,
+                )
+                forced = True
+            else:
                 _LOGGER.warning(
                     "%s stand auf '%s' – stelle zurück auf 'external'", select_id, select_state.state
                 )
@@ -383,10 +469,8 @@ class HeizplanManager:
                 info["last_reset"] = now.isoformat()
                 forced = True
 
-            sensor_state = self.hass.states.get(room["temp_sensor"])
-            if sensor_state is None or sensor_state.state in BAD_STATES:
+            if value is None:
                 return
-            value = round(float(sensor_state.state), 1)
             last_push = info.get("pushed_at")
             if (
                 forced
