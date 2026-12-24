@@ -21,6 +21,12 @@ Temperaturen für „Warm“ und „Nacht“ – bedienbar über eine einzige Da
 - **Externer Temperatursensor (Aqara E1)**: Überträgt die Hygrometer-Temperatur (bei Änderung,
   spätestens alle 5 Minuten) und stellt `select.*_sensor` automatisch zurück auf `external`,
   wenn das Thermostat auf `internal` springt. Die Karte zeigt das 24 h lang als Hinweis an.
+- **Rückfall bei ausgefallenem Hygrometer**: Kommt 2 Stunden lang kein Lebenszeichen oder ist
+  der Wert 10 Minuten lang nicht verfügbar, stellt Heizplan `select.*_sensor` auf `internal` und
+  zeigt das in der Karte an. Sobald das Hygrometer wieder sendet, geht es zurück auf `external`.
+  Als Lebenszeichen zählen alle Messwerte des Geräts. Empfohlen ist zusätzlich `last_seen` in
+  Zigbee2MQTT (`ISO_8601`) samt der in HA zunächst deaktivierten Entität `sensor.*_last_seen`:
+  Ohne sie wirkt ein alter Wert nach einem Neustart erneut bis zu 2 Stunden lang aktuell.
 
 ## Installation
 
@@ -46,7 +52,7 @@ nicht bearbeiten. Dann diese Ressource in `configuration.yaml` ergänzen:
 lovelace:
   resource_mode: yaml
   resources:
-    - url: /heizplan_static/0.4.2/heizplan-card-loader.js
+    - url: /heizplan_static/0.4.3/heizplan-card-loader.js
       type: js
 ```
 
@@ -69,7 +75,7 @@ die Dashboard-Karte selbst ist keine Custom-Element-Registrierung nötig:
 
 ```yaml
 type: iframe
-url: /heizplan_static/0.4.2/heizplan-frame.html?room=buro&title=
+url: /heizplan_static/0.4.3/heizplan-frame.html?room=buro&title=
 grid_options:
   columns: 12
   rows: 10
